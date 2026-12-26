@@ -1,0 +1,109 @@
+systemctl() {
+    local green red yellow nc
+    if [[ -t 1 ]]; then
+        green="$(tput setaf 2)"
+        red="$(tput setaf 1)"
+        yellow="$(tput setaf 3)"
+        nc="$(tput sgr0)"
+    fi
+
+    local action="$1"
+
+    # Only intercept start, stop, restart, reload, and status when at least one unit is passed
+    if [[ "$#" -ge 2 && "$action" =~ ^(start|stop|restart|reload|status)$ ]]; then
+        shift
+        local full_output=0
+        local services=()
+        local arg
+
+        # Parse arguments to separate -v/--full from service names
+        for arg in "$@"; do
+            case "$arg" in
+                -v|--full)
+                    full_output=1
+                    ;;
+                -*)
+                    # If any other native systemctl flag (like --user or --no-block) is used,
+                    # fall back directly to the native binary to avoid breaking flags.
+                    command systemctl "$action" "$@"
+                    return $?
+                    ;;
+                *)
+                    services+=("$arg")
+                    ;;
+            esac
+        done
+
+        # Ensure at least one service name was found
+        if [[ "${#services[@]}" -eq 0 ]]; then
+            command systemctl "$action" "$@"
+            return $?
+        fi
+
+        # If -v or --full was passed, run native systemctl without the custom flag
+        if [[ "$full_output" -eq 1 ]]; then
+            command systemctl "$action" "${services[@]}"
+            return $?
+        fi
+
+        local overall_rc=0
+        local service
+
+        # Loop through every service specified on the command line
+        for service in "${services[@]}"; do
+            if [[ "$action" == "status" ]]; then
+                local state substate pid
+                state=$(command systemctl is-active "$service" 2>/dev/null)
+                local rc=$?
+                [[ "$rc" -ne 0 ]] && overall_rc="$rc"
+
+                case "$state" in
+                    active)
+                        substate=$(command systemctl show -p SubState --value "$service" 2>/dev/null)
+                        pid=$(command systemctl show -p MainPID --value "$service" 2>/dev/null)
+                        if [[ -n "$pid" && "$pid" -ne 0 ]]; then
+                            printf "%s (pid %s) is %s%s%s...\n" "$service" "$pid" "$green" "${substate:-running}" "$nc"
+                        else
+                            printf "%s is %s%s%s...\n" "$service" "$green" "${substate:-active}" "$nc"
+                        fi
+                        ;;
+                    inactive)
+                        printf "%s is %sstopped%s\n" "$service" "$yellow" "$nc"
+                        ;;
+                    failed)
+                        printf "%s is %sdead (failed)%s\n" "$service" "$red" "$nc"
+                        ;;
+                    *)
+                        printf "%s status: %s%s%s\n" "$service" "$yellow" "${state:-unknown}" "$nc"
+                        ;;
+                esac
+            else
+                local label
+                case "$action" in
+                    start)   label="Starting" ;;
+                    stop)    label="Stopping" ;;
+                    restart) label="Restarting" ;;
+                    reload)  label="Reloading" ;;
+                esac
+
+                printf "%-55s" "${label} ${service}:"
+
+                local err_msg
+                if err_msg=$(command systemctl "$action" "$service" 2>&1); then
+                    printf "[  %sOK%s  ]\n" "$green" "$nc"
+                else
+                    printf "[ %sERROR%s ]\n" "$red" "$nc"
+                    overall_rc=1
+                    if [[ -n "$err_msg" ]]; then
+                        printf "  %s->%s %s\n" "$yellow" "$nc" "$err_msg" >&2
+                    fi
+                fi
+            fi
+        done
+
+        return "$overall_rc"
+    else
+        # Pass all other commands (enable, disable, daemon-reload, etc.) straight through
+        command systemctl "$@"
+    fi
+}
